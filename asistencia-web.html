@@ -22,7 +22,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
-  <link rel="stylesheet" href="./asistencia.css?v=20261118a-entrada-15min">
+  <link rel="stylesheet" href="./asistencia.css?v=20261210a-incapacidad-codigo">
 </head>
 <body>
   <main class="shell">
@@ -101,6 +101,10 @@
         <button id="manualExitTabButton" class="tab-button hidden" type="button">
           <i data-lucide="log-out"></i>
           Salida incapacidad
+        </button>
+        <!-- Salida incapacidad: oculta; solo se abre con el código del coordinador -->
+        <button id="incapLockButton" class="tab-button hidden" type="button" title="Acceso con código" aria-label="Acceso con código" style="opacity:.55">
+          <i data-lucide="lock"></i>
         </button>
       </nav>
 
@@ -1691,6 +1695,20 @@
       </div>
     </section>
 
+    <section id="incapClaveOverlay" class="process-overlay hidden" aria-modal="true" role="dialog" aria-labelledby="incapClaveTitle">
+      <div class="process-modal alert-modal">
+        <div class="tutorial-icon" aria-hidden="true"><i data-lucide="lock"></i></div>
+        <strong id="incapClaveTitle">Acceso con código</strong>
+        <p>Esta sección está reservada. Digita el código de acceso.</p>
+        <input id="incapClaveInput" type="password" class="admin-clave-input" placeholder="Código" autocomplete="off" autocapitalize="characters">
+        <p id="incapClaveError" class="admin-clave-error hidden">Código incorrecto.</p>
+        <div class="confirm-actions">
+          <button id="incapClaveCancel" class="secondary" type="button">Cancelar</button>
+          <button id="incapClaveAccept" class="primary" type="button">Entrar</button>
+        </div>
+      </div>
+    </section>
+
     <div id="updateBanner" class="update-banner hidden" role="status">
       <span>Hay una nueva versi&oacute;n disponible.</span>
       <button id="updateBannerButton" class="primary" type="button">Actualizar</button>
@@ -1796,7 +1814,7 @@
   <script src="https://unpkg.com/lucide@latest"></script>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script src="./supabase-config.js"></script>
-  <script src="./asistencia.js?v=20261118a-entrada-15min"></script>
+  <script src="./asistencia.js?v=20261210a-incapacidad-codigo"></script>
 </body>
 </html>
 

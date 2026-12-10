@@ -176,6 +176,8 @@ const state = {
   enrollCandidate: null,
   enrollColaborador: null,
   manualAuthId: null,
+  incapClave: null,     // código de acceso a Salida incapacidad (solo en memoria)
+  incapUserId: null,    // usuario con el que se abrió (si cambia, se vuelve a cerrar)
   manualLocation: null,
   manualSelfieBlob: null,
   manualCameraStream: null,
@@ -365,6 +367,12 @@ const elements = {
   adminClaveError: $("#adminClaveError"),
   adminClaveAccept: $("#adminClaveAccept"),
   adminClaveCancel: $("#adminClaveCancel"),
+  incapLockButton: $("#incapLockButton"),
+  incapClaveOverlay: $("#incapClaveOverlay"),
+  incapClaveInput: $("#incapClaveInput"),
+  incapClaveError: $("#incapClaveError"),
+  incapClaveAccept: $("#incapClaveAccept"),
+  incapClaveCancel: $("#incapClaveCancel"),
   cameraButton: $("#cameraButton"),
   cameraBox: $("#cameraBox"),
   cameraVideo: $("#cameraVideo"),
@@ -1178,6 +1186,8 @@ async function login(event) {
 
 async function logout() {
   state.adminUnlocked = false;
+  state.incapClave = null;
+  state.incapUserId = null;
   try { sessionStorage.removeItem("admin_unlocked"); } catch (_) {}
   await supabaseClient.auth.signOut();
 }
@@ -1191,7 +1201,9 @@ function applyTabVisibility() {
   const mostrarAdmin = state.isAdmin && !esMovil;
 
   elements.adminTabButton.classList.toggle("hidden", !mostrarAdmin);
-  elements.manualExitTabButton?.classList.toggle("hidden", !mostrarAdmin);
+  // Salida incapacidad: oculta. Solo aparece después de digitar el código (candado).
+  elements.manualExitTabButton?.classList.toggle("hidden", !(mostrarAdmin && isIncapUnlocked()));
+  elements.incapLockButton?.classList.toggle("hidden", !mostrarAdmin || isIncapUnlocked());
 
   // Si el usuario esta en una pestaña de admin que ya no debe verse, volver a Registro.
   // (La Base de colaboradores ahora vive dentro del panel de Administración.)
@@ -3885,7 +3897,72 @@ function requireAdminClave() {
   });
 }
 
+// ---- Código de acceso a "Salida incapacidad" (verificado en el servidor) ----
+// El código vive en Vault (clave_salida_incapacidad); el navegador solo lo guarda
+// en memoria para mandarlo al generar la autorización. Al recargar o cerrar sesión
+// se vuelve a pedir.
+function isIncapUnlocked() {
+  return Boolean(state.incapClave) && Boolean(state.user) && state.incapUserId === state.user.id;
+}
+
+function lockIncapModule() {
+  state.incapClave = null;
+  state.incapUserId = null;
+  applyTabVisibility();
+  if (elements.manualExitPanel && !elements.manualExitPanel.classList.contains("hidden")) showTab("register");
+}
+
+function requireIncapClave() {
+  if (isIncapUnlocked()) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    elements.incapClaveInput.value = "";
+    elements.incapClaveError.classList.add("hidden");
+    elements.incapClaveOverlay.classList.remove("hidden");
+    setTimeout(() => elements.incapClaveInput.focus(), 60);
+
+    const cleanup = () => {
+      elements.incapClaveOverlay.classList.add("hidden");
+      elements.incapClaveAccept.removeEventListener("click", onAccept);
+      elements.incapClaveCancel.removeEventListener("click", onCancel);
+      elements.incapClaveInput.removeEventListener("keydown", onKey);
+    };
+    const onAccept = async () => {
+      const clave = elements.incapClaveInput.value.trim();
+      if (!clave) return;
+      elements.incapClaveAccept.disabled = true;
+      const { data, error } = await supabaseClient.rpc("verificar_clave_incapacidad", { p_clave: clave });
+      elements.incapClaveAccept.disabled = false;
+      if (!error && data === true) {
+        state.incapClave = clave;
+        state.incapUserId = state.user?.id || null;
+        cleanup();
+        resolve(true);
+      } else {
+        elements.incapClaveError.classList.remove("hidden");
+        elements.incapClaveInput.value = "";
+        elements.incapClaveInput.focus();
+      }
+    };
+    const onCancel = () => { cleanup(); resolve(false); };
+    const onKey = (event) => { if (event.key === "Enter") { event.preventDefault(); onAccept(); } };
+    elements.incapClaveAccept.addEventListener("click", onAccept);
+    elements.incapClaveCancel.addEventListener("click", onCancel);
+    elements.incapClaveInput.addEventListener("keydown", onKey);
+  });
+}
+
+async function openIncapModule() {
+  const ok = await requireIncapClave();
+  if (!ok) return;
+  applyTabVisibility();
+  showTab("manualexit");
+}
+
 function showTab(tabName) {
+  // Salida incapacidad exige el código de acceso (se pide con el candado).
+  if (tabName === "manualexit" && !isIncapUnlocked()) {
+    tabName = "register";
+  }
   // El panel de Administración exige clave: si no está desbloqueado, no se muestra.
   if (tabName === "admin" && !isAdminUnlocked()) {
     tabName = "register";
@@ -10468,7 +10545,8 @@ async function manualRequestCode() {
   try {
     const { data, error } = await supabaseClient.rpc("generar_codigo_salida_manual", {
       p_colaborador_dni: dni,
-      p_motivo: motivo
+      p_motivo: motivo,
+      p_clave: state.incapClave
     });
     if (error) throw error;
     state.manualAuthId = data.id;
@@ -10481,6 +10559,8 @@ async function manualRequestCode() {
     // Si aun no hay ubicacion, intentala automaticamente en paralelo.
     if (!state.manualLocation) manualAutoLocation();
   } catch (error) {
+    // Si el código de acceso cambió o ya no sirve, se cierra el módulo otra vez.
+    if (/código de acceso/i.test(error?.message || "")) lockIncapModule();
     setMessage(elements.manualMessage, error.message || "No se pudo generar el código.", "error");
   } finally {
     setBusy(elements.manualCodeButton, false);
@@ -10984,6 +11064,7 @@ elements.adminTabButton.addEventListener("click", async () => {
   if (ok) showTab("admin");
 });
 elements.manualExitTabButton?.addEventListener("click", () => showTab("manualexit"));
+elements.incapLockButton?.addEventListener("click", openIncapModule);
 elements.searchButton.addEventListener("click", buscarColaborador);
 elements.dniInput.addEventListener("input", scheduleDniValidation);
 elements.dniInput.addEventListener("keydown", (event) => {
