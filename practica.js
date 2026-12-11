@@ -10,7 +10,9 @@
   const EXAMEN_APRUEBA = 8;
   const TOLERANCIA = 2; // % de margen alrededor del botón al tocar la pantalla
   const ROLES = {
-    conductor: { nombre: "Conductor", grupo: "conductor" },
+    // Sin «Conductor» en la lista (pedido del 4-nov-2026). Sus preguntas (rol "conductor") se dejan
+    // en el banco por si se vuelve a agregar: con agregar aquí conductor: { nombre: "Conductor",
+    // grupo: "conductor" } y su botón en practica.html vuelven a salir.
     movilidad: { nombre: "Gestor de movilidad", grupo: "sin_programacion" },
     servicios: { nombre: "Gestor de servicios y embarque", grupo: "sin_programacion" },
     lider_servicio: { nombre: "Líder de servicio", grupo: "sin_programacion" },

@@ -956,6 +956,19 @@ async function verificarHoraOficial() {
     const t = marca.time.length === 5 ? `${marca.time}:00` : marca.time;
     const marcaMs = new Date(`${marca.date}T${t}-05:00`).getTime();
     if (!isNaN(marcaMs) && Math.abs(marcaMs - oficialMs) > toleranciaMs) {
+      // MODO LOCAL (pedido del 20-nov-2026): el administrador puede poner la hora a mano,
+      // para registrar una marca que se le olvidó a alguien o para probar los avisos. Solo
+      // hacia atrás, se confirma antes de guardar y la marca queda con origen "manual" y la
+      // hora oficial anotada. No es intento de suplantación. En producción no aplica.
+      if (horaEditadaEnLocal()) {
+        if (marcaMs > oficialMs) {
+          const msg = `La hora puesta (${horaColombiaTexto(marcaMs, oficialMs)}) es posterior a la `
+            + `hora oficial (${horaColombiaTexto(oficialMs, oficialMs)}): no se puede marcar en el futuro.`;
+          showAlertModal("Hora en el futuro", msg);
+          return { ok: false, mensaje: msg };
+        }
+        return { ok: true, horaManualLocal: { marcaMs, oficialMs } };
+      }
       tipo = "hora_marca_editada";
       horaMs = marcaMs;
     }
@@ -996,6 +1009,11 @@ function isLocalEnv() {
   return ["localhost", "127.0.0.1", "0.0.0.0", ""].includes(location.hostname);
 }
 
+// En local, ¿se puso la fecha u hora de la marca a mano? (ver verificarHoraOficial)
+function horaEditadaEnLocal() {
+  return isLocalEnv() && (state.reportDateTouched || state.reportTimeTouched);
+}
+
 function renderServerClock() {
   const now = getTrustedNowParts();
   // En local, si el usuario ya edito manualmente el campo, no lo pisamos con el reloj.
@@ -1010,7 +1028,7 @@ function configureReportTimeControls() {
   elements.reportDateInput.readOnly = !local;
   elements.reportTimeInput.readOnly = !local;
   elements.reportTimeHint.textContent = local
-    ? "MODO LOCAL: puedes cambiar la fecha y hora para probar los avisos, pero una marca con una hora distinta a la oficial no se guarda (queda como intento de suplantación)."
+    ? "MODO LOCAL: puedes poner la fecha y hora a mano (solo hacia atrás). Antes de guardar se pide confirmar; la marca queda con origen manual, se envía a Buk y se anota la hora oficial."
     : "La fecha y hora vienen del servidor y no se pueden modificar.";
 }
 
@@ -4911,10 +4929,12 @@ const LIMITE_HORAS_JORNADA = 16;
 // casi siempre es un error de digitacion, asi que ahi si se para y se pregunta.
 const CIERRE_HORAS_MAX = 20;
 
+// "Se le olvidó marcar la salida el día anterior" ya no esta (29-nov-2026): si olvido
+// la salida, esta LLEGANDO, y registrar SALIDA ahora cierra el turno viejo con la hora
+// de hoy. Era el motivo con el que empezaban las cadenas de sentido invertido.
 const MOTIVOS_JORNADA_EXTENDIDA = [
   "El relevo no llegó y le tocó seguir",
   "Vehículo varado, esperó el auxilio",
-  "Se le olvidó marcar la salida el día anterior",
   "Apoyo a otro turno por falta de personal",
   "Novedad en vía que alargó el recorrido",
   "Error en la hora de la marca de entrada"
@@ -4950,7 +4970,10 @@ async function confirmarJornadaExtendida(sentido) {
     + `cierra una jornada de ${horas} h — ${Math.round((horas - LIMITE_HORAS_JORNADA) * 10) / 10} h `
     + `por encima del máximo de ${LIMITE_HORAS_JORNADA} h que acepta Buk. `
     + "La marca se va a guardar, pero Buk la va a rechazar y no entrará a nómina. "
-    + "Explica qué pasó: queda como novedad a tu nombre para que administración la revise.",
+    + "Si en realidad está LLEGANDO porque no marcó la salida anterior, cancela, cambia "
+    + "el tipo de marca a ENTRADA y declara a qué hora terminó ese turno. "
+    + "Si de verdad sigue en la misma jornada, explica qué pasó: queda como novedad a tu "
+    + "nombre para que administración la revise.",
     MOTIVOS_JORNADA_EXTENDIDA
   );
   if (motivo === null) return false;
@@ -5157,7 +5180,21 @@ function pedirCierreTurno({ open, horaAbierta, sugerencia, horaTurnoHoy, nombre 
 
 // Cierra el turno anterior en la hora que DECLARA el operario y deja la marca de hoy
 // como ENTRADA. Devuelve true si el turno quedo cerrado.
-async function ofrecerCierreTurnoAnterior(sug) {
+//
+// Una sola declaracion a la vez (29-nov-2026). La piden la validacion de la cedula, el
+// boton Registrar, el cambio manual de sentido y el boton del banner; si dos coincidian
+// se abrian dos dialogos sobre el mismo overlay, un solo clic en Aceptar resolvia los
+// dos y el cierre se guardaba dos veces (8 turnos en nov). La segunda llamada recibe la
+// misma promesa. En la base, cerrar_turno_automatico ademas bloquea la entrada.
+let cierreTurnoEnCurso = null;
+function ofrecerCierreTurnoAnterior(sug) {
+  if (cierreTurnoEnCurso) return cierreTurnoEnCurso;
+  cierreTurnoEnCurso = declararCierreTurnoAnterior(sug)
+    .finally(() => { cierreTurnoEnCurso = null; });
+  return cierreTurnoEnCurso;
+}
+
+async function declararCierreTurnoAnterior(sug) {
   const open = state.openEntrada;
   if (!open?.id) return false;
   const dni = state.colaborador?.dni || open.dni || normalizeDni(elements.dniInput?.value);
@@ -5195,6 +5232,15 @@ async function ofrecerCierreTurnoAnterior(sug) {
       // en vez de dejar bloqueado a quien si puede marcar.
       await loadLastAttendance(dni);
       computeOpenEntrada();
+      // Lo cerro otro equipo (o otra pestaña) entre tanto: no es un error, el turno
+      // ya quedo cerrado y lo que sigue es la ENTRADA de hoy.
+      if (data?.ya_cerrado && !state.openEntrada) {
+        state.cierrePendiente = null;
+        renderProgramacionBanner();
+        setMessage(elements.formMessage,
+          `El turno del ${open.fecha} ya estaba cerrado. Ahora registra la ENTRADA de hoy.`, "success");
+        return true;
+      }
       showAlertModal(
         "No se pudo cerrar el turno anterior",
         `${data?.error || "Error cerrando el turno."} `
@@ -5247,6 +5293,40 @@ function refrescarPorFechaReporte() {
   }, 350);
 }
 
+/* --------------------------------------------------------------------------
+   Gestores, lideres y demas cargos SIN programacion (29-nov-2026).
+
+   Sin horario, el sentido sale de la ultima marca: con una entrada abierta, lo que
+   sigue es SALIDA. Si la persona olvido marcar la salida, la marca con la que LLEGA
+   al dia siguiente quedaba como SALIDA (jornada de 16-48 h que Buk rechaza) y desde
+   ahi el sentido se invertia en cadena: su salida real quedaba como ENTRADA y la
+   llegada siguiente cerraba una jornada falsa de 14-16 h que Buk SI acepta (dos casos de 14,9 h
+   y 15,9 h en nov; 10 jornadas abiertas del 16 al 28 nov).
+
+   Entre sep y nov, 3.837 jornadas sin programacion: el 96 % dura menos de 12 h. Con
+   una entrada abierta de mas de HORAS_PREGUNTAR_SENTIDO ya no se supone: se pregunta.
+   -------------------------------------------------------------------------- */
+const HORAS_PREGUNTAR_SENTIDO = 12;
+
+// true si quien registra confirma que la persona esta LLEGANDO a un turno nuevo.
+async function sinProgramacionEstaLlegando() {
+  const open = state.openEntrada;
+  const horas = horasJornadaAbierta();
+  if (!open || horas === null || horas < HORAS_PREGUNTAR_SENTIDO) return false;
+
+  const nombre = state.colaborador?.nombre || state.csvCandidate?.nombre || "Esta persona";
+  return confirmGraphical(
+    "¿Está llegando o saliendo?",
+    `${nombre} tiene una ENTRADA abierta del ${open.fecha} a las ${String(open.hora).slice(0, 5)}, `
+    + `hace ${horas} h, y no tiene horario programado que diga qué sigue. `
+    + "Si está LLEGANDO a un turno nuevo, primero se declara a qué hora terminó el turno "
+    + "anterior y la marca de ahora queda como ENTRADA. Si de verdad está SALIENDO de esa "
+    + "jornada, la marca queda como SALIDA.",
+    "Está llegando (no marcó la salida anterior)",
+    "Está saliendo de esa jornada"
+  );
+}
+
 // Decide el sentido inicial dando prioridad a la programacion sobre la ultima marca.
 async function resolverSentidoInicial() {
   const sug = sentidoSugeridoPorProgramacion();
@@ -5259,8 +5339,15 @@ async function resolverSentidoInicial() {
     return;
   }
 
-  // Sin programacion confiable se conserva el criterio anterior.
+  // Sin programacion confiable se conserva el criterio anterior (SALIDA), salvo que la
+  // entrada abierta sea tan vieja que lo mas probable es que este llegando: entonces se
+  // pregunta, y si llega se declara primero el cierre del turno viejo.
   if (!sug || sug.dist > SENTIDO_PROG_MAX_MIN) {
+    if (await sinProgramacionEstaLlegando()) {
+      await ofrecerCierreTurnoAnterior(null);
+      state.nextSentido = "entrada";
+      return;
+    }
     state.nextSentido = "salida";
     return;
   }
@@ -6239,7 +6326,13 @@ function setupHistoryDefaults() {
   elements.historyEndDateInput.value = now.date;
 }
 
+// MODO LOCAL (pedido del 20-nov-2026): la ubicacion se simula en Miami, sin pedir el GPS.
+// Lo que se guarde desde local lleva estas coordenadas y la observacion dice que es simulada.
+const UBICACION_LOCAL_SIMULADA = { latitud: 25.761681, longitud: -80.191788, precision: 20, simulada: true };
+const UBICACION_SIMULADA_TEXTO = "UBICACIÓN SIMULADA (modo local): Miami, no es la ubicación real";
+
 async function getLocation() {
+  if (isLocalEnv()) return { ...UBICACION_LOCAL_SIMULADA };
   if (!navigator.geolocation) {
     return { error: "unsupported", message: "Tu navegador no soporta geolocalizacion." };
   }
@@ -6338,7 +6431,8 @@ async function captureCurrentLocation() {
   if (!requireOnline()) return null;
 
   // Verifica el permiso antes de intentar: si esta bloqueado, guia para habilitarlo.
-  const permiso = await estadoPermisoUbicacion();
+  // En local la ubicacion es simulada (Miami): no depende del permiso del navegador.
+  const permiso = isLocalEnv() ? "granted" : await estadoPermisoUbicacion();
   if (permiso === "denied") {
     state.currentLocation = null;
     elements.locationStatus.textContent = "Ubicación BLOQUEADA en el navegador. Debes habilitarla para registrar.";
@@ -6419,7 +6513,8 @@ function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
 
 function formatLocationStatus(location, point) {
   const precision = location.precision ? `Precision ${Math.round(location.precision)} m.` : "";
-  const coords = `Lat ${Number(location.latitud).toFixed(6)}, Lon ${Number(location.longitud).toFixed(6)}.`;
+  const coords = (location.simulada ? `${UBICACION_SIMULADA_TEXTO}. ` : "")
+    + `Lat ${Number(location.latitud).toFixed(6)}, Lon ${Number(location.longitud).toFixed(6)}.`;
   if (!point) return `${coords} ${precision} Sin puntos operativos configurados.`;
 
   const distance = Math.round(point.distance);
@@ -6553,7 +6648,9 @@ async function submitAttendance(event) {
     return;
   }
   computeOpenEntrada();
-  if (state.nextSentido === "entrada" && state.openEntrada
+  // Con un cierre pendiente por declarar no se pasa a SALIDA: ese turno es viejo (lo
+  // dijo el horario o quien registra) y cerrarlo con la hora de ahora es el error.
+  if (state.nextSentido === "entrada" && state.openEntrada && !state.cierrePendiente
       && entradaAbiertaEsDelTurnoActual(state.openEntrada)) {
     const open = state.openEntrada;
     setSentido("salida");
@@ -6706,10 +6803,30 @@ async function submitAttendance(event) {
     return;
   }
 
+  // Modo LOCAL con la hora puesta a mano: confirmar antes de guardar y enviar a Buk,
+  // para que probar los avisos no deje marcas de verdad sin querer.
+  if (horaVerificada.horaManualLocal) {
+    const marca = getReportParts();
+    const oficial = getTrustedNowParts();
+    const seguirHoraManual = await confirmGraphical(
+      "Marca con hora puesta a mano",
+      `Se va a guardar la ${String(state.nextSentido || "").toUpperCase()} de `
+        + `${state.colaborador?.nombre || "este colaborador"} con fecha ${marca.date} y hora `
+        + `${marca.time.slice(0, 5)} (la hora oficial ahora es ${oficial.date} ${oficial.time.slice(0, 5)}). `
+        + "Queda con origen manual y se envía a Buk. ¿Guardarla?",
+      "Guardar con esa hora",
+      "Cancelar"
+    );
+    if (!seguirHoraManual) {
+      setMessage(elements.formMessage, "Registro cancelado: la marca con hora puesta a mano no se guardó.", "");
+      return;
+    }
+  }
+
   state.submittingMark = true;
   setBusy(elements.submitButton, true);
   elements.submitButton.classList.remove("attention");
-  showProcess("Registrando asistencia", "Guardando foto, marca y envio a Buk/Ctrlit...");
+  showProcess("Registrando asistencia", "Guardando foto y marca...");
 
   let bukAceptado = false;
   let marcaGuardadaLocal = false;
@@ -6776,12 +6893,25 @@ async function submitAttendance(event) {
       jornadaBuk = now.date;
     }
 
+    // 10-dic-2026: las marcas de los conductores de la Base 3 NO van a Buk desde aqui.
+    // Las aprueba (o corrige) la base en CombuAsigna > Mi base > Aprobar horas, y de alla
+    // salen a Buk. Lo decide la base de datos (base_que_aprueba_horas + su trigger).
+    showProcess("Registrando asistencia", "Revisando quién aprueba la marca...");
+    const baseAprueba = await baseQueApruebaHoras(state.colaborador.id, sentido);
+    const retenidaBase = Boolean(baseAprueba);
+    let bukData = null;
+    let bukError = null;
+    const trazaBuk = [];
+
+    if (retenidaBase) {
+      trazaBuk.push({ paso: "retenida_para_base", base: baseAprueba });
+    } else {
     showProcess("Validando con Buk/Ctrlit", "Consultando obra real del colaborador en Buk...");
     const { obraId: obraIdReal, lookup: colaboradorLookup } = await lookupObraIdDeColaborador(colaboradorDni);
     console.log("[BUK] lookup colaborador", { obraIdReal, colaboradorLookup });
     const obraIdAUsar = obraIdReal || BUK_OBRA_ID;
 
-    const trazaBuk = [{ paso: "lookup_colaborador", lookup: colaboradorLookup, obra_id_resuelto: obraIdAUsar }];
+    trazaBuk.push({ paso: "lookup_colaborador", lookup: colaboradorLookup, obra_id_resuelto: obraIdAUsar });
     const payloadSalida = {
       obra_id: obraIdAUsar,
       dni_colaborador: colaboradorDni,
@@ -6792,7 +6922,7 @@ async function submitAttendance(event) {
     };
 
     console.log("[BUK] enviando salida (intento 1)", payloadSalida);
-    let { data: bukData, error: bukError } = await invocarBukConReintento(payloadSalida);
+    ({ data: bukData, error: bukError } = await invocarBukConReintento(payloadSalida));
     console.log("[BUK] respuesta salida (intento 1)", { data: bukData, error: bukError });
     trazaBuk.push({ paso: "salida_intento_1", payload: payloadSalida, respuesta: bukData ?? null, transportError: bukError?.message ?? null });
 
@@ -6848,16 +6978,19 @@ async function submitAttendance(event) {
       }
     }
 
-    showBukResult({ resultado_final: bukData || bukError, trazaBuk });
+    }   // fin del envio a Buk (no corre si la marca la aprueba la base)
+
+    showBukResult({ resultado_final: retenidaBase ? { retenida_para: baseAprueba } : (bukData || bukError), trazaBuk });
 
     // Politica: la marca DEBE quedar guardada en Supabase aunque Buk la rechace.
     // Si Buk rechaza, se guarda con enviado_buk=false y el detalle del error,
     // para que quede registrada y aparezca en la pestana "Rechazos Buk".
-    const bukOk = !bukError && !!bukData?.ok;
-    const bukErrorText = bukOk ? "" : (mejorErrorBuk(bukData) || bukError?.message || "Buk/Ctrlit rechazo la marca.");
+    // Si la aprueba la base, se guarda sin Buk y sin error: la manda la base al aprobar.
+    const bukOk = !retenidaBase && !bukError && !!bukData?.ok;
+    const bukErrorText = (bukOk || retenidaBase) ? "" : (mejorErrorBuk(bukData) || bukError?.message || "Buk/Ctrlit rechazo la marca.");
     if (bukOk) {
       bukAceptado = true;
-    } else {
+    } else if (!retenidaBase) {
       setNextActionNotice(`Buk rechazo la marca, pero se guardara en la base como pendiente. Detalle: ${bukErrorText}`);
     }
 
@@ -6894,10 +7027,18 @@ async function submitAttendance(event) {
     const driverObservation = state.isDriverCandidate
       ? `Conductor: vehiculo ${selectedVehicleLabel}; base ${elements.baseInput.value.trim()}; ubicacion ${elements.locationStatus.textContent}`
       : "";
-    const origen = state.isAdmin
-      ? "admin_form"
-      : (esMovil ? "movil" : "web");
-    const bukObservation = bukOk ? "" : `Buk rechazo la marca: ${bukErrorText}`;
+    // Modo LOCAL con la hora puesta a mano: origen "manual" (el trigger de hora oficial
+    // no lo bloquea) y queda anotada la hora oficial y quien la puso.
+    const horaManual = horaAlMarcar.horaManualLocal || null;
+    const oficialManual = horaManual ? getTodayPartsFromDate(new Date(horaManual.oficialMs)) : null;
+    const horaManualObs = horaManual
+      ? `HORA PUESTA A MANO (modo local): ${now.date} ${now.time.slice(0, 5)}; hora oficial al `
+        + `registrar ${oficialManual.date} ${oficialManual.time.slice(0, 5)}; por ${state.user.email || state.user.id}`
+      : "";
+    const origen = horaManual
+      ? "manual"
+      : (state.isAdmin ? "admin_form" : (esMovil ? "movil" : "web"));
+    const bukObservation = (bukOk || retenidaBase) ? "" : `Buk rechazo la marca: ${bukErrorText}`;
     // La explicacion de la jornada extendida va tambien en la observacion, para que
     // se vea en los reportes de siempre y no solo en la pestaña de la novedad.
     const motivoJornadaObs = state.motivoJornadaExtendida
@@ -6923,14 +7064,16 @@ async function submitAttendance(event) {
       ubicacion_precision_m: location.precision || null,
       origen,
       registrado_por: state.user.id,
-      observacion: [sentidoRevisadoObs, state.motivoDesfase, motivoJornadaObs, userObservation, faceObservation, driverObservation, mobileObservation, fotoWarning, bukObservation].filter(Boolean).join(" | ") || null,
+      observacion: [horaManualObs, location.simulada ? UBICACION_SIMULADA_TEXTO : "", sentidoRevisadoObs, state.motivoDesfase, motivoJornadaObs, userObservation, faceObservation, driverObservation, mobileObservation, fotoWarning, bukObservation].filter(Boolean).join(" | ") || null,
       celular_comprobante: normalizarCelularCo(elements.celularComprobanteInput?.value)
         || elements.celularComprobanteInput?.value.trim() || null,
       enviado_buk: bukOk,
       buk_status: bukData?.status ?? null,
-      buk_respuesta: { obra_id_usado: bukData?.obra_id_usado ?? null, intentos: bukData?.intentos ?? [], error: bukErrorText || null },
-      buk_error: bukOk ? null : bukErrorText,
-      buk_enviado_at: new Date().toISOString()
+      buk_respuesta: retenidaBase
+        ? { retenida_para: baseAprueba }
+        : { obra_id_usado: bukData?.obra_id_usado ?? null, intentos: bukData?.intentos ?? [], error: bukErrorText || null },
+      buk_error: (bukOk || retenidaBase) ? null : bukErrorText,
+      buk_enviado_at: retenidaBase ? null : new Date().toISOString()
     };
 
     const { data: insertedAttendance, error: insertError } = await supabaseClient
@@ -7005,8 +7148,14 @@ async function submitAttendance(event) {
         sonarData?.conductor?.dr_id ? `dr_id ${sonarData.conductor.dr_id}` : "",
         sonarData?.vehiculo?.m_id ? `mId ${sonarData.vehiculo.m_id}` : ""
       ].filter(Boolean).join(" | ");
-      const bukParte = bukOk ? "" : ` Ademas, Buk rechazo la marca (queda pendiente): ${bukErrorText}.`;
+      const bukParte = (bukOk || retenidaBase) ? "" : ` Ademas, Buk rechazo la marca (queda pendiente): ${bukErrorText}.`;
       setMessage(elements.formMessage, `Asistencia guardada, pero Sonar no asigno el conductor: ${sonarDebug}.${bukParte}`, "error");
+    } else if (retenidaBase) {
+      setMessage(
+        elements.formMessage,
+        `Asistencia registrada. La ${baseAprueba} revisa la hora en CombuAsigna y desde allá se envía a Buk.`,
+        "success"
+      );
     } else if (!bukOk) {
       setMessage(
         elements.formMessage,
@@ -7039,15 +7188,19 @@ async function submitAttendance(event) {
       ["Ubicacion", (location.latitud && location.longitud)
         ? `${Number(location.latitud).toFixed(5)}, ${Number(location.longitud).toFixed(5)}`
         : "SIN UBICACION", !(location.latitud && location.longitud)],
-      ["Estado Buk", bukOk ? "Aceptada por Buk/Ctrlit" : `Rechazada (pendiente): ${bukErrorText}`, !bukOk]
+      retenidaBase
+        ? ["Estado Buk", `Por aprobar: la ${baseAprueba} la revisa en CombuAsigna y la envía a Buk`]
+        : ["Estado Buk", bukOk ? "Aceptada por Buk/Ctrlit" : `Rechazada (pendiente): ${bukErrorText}`, !bukOk]
     ].filter(Boolean);
 
     showRegistroModal({
-      titulo: bukOk ? "Asistencia registrada" : "Marca guardada (pendiente de Buk)",
-      subtitulo: bukOk
-        ? "La marca se guardo y se envio a Buk/Ctrlit."
-        : "La marca quedo guardada. Buk/Ctrlit la rechazo y quedo pendiente de reenvio.",
-      ok: bukOk,
+      titulo: (bukOk || retenidaBase) ? "Asistencia registrada" : "Marca guardada (pendiente de Buk)",
+      subtitulo: retenidaBase
+        ? `La marca se guardó. La ${baseAprueba} la aprueba en CombuAsigna y desde allá se envía a Buk.`
+        : bukOk
+          ? "La marca se guardo y se envio a Buk/Ctrlit."
+          : "La marca quedo guardada. Buk/Ctrlit la rechazo y quedo pendiente de reenvio.",
+      ok: bukOk || retenidaBase,
       filas: filasResumen
     });
 
@@ -8465,6 +8618,26 @@ async function invocarBukConReintento(payload, maxIntentos = 3) {
   return resultado;
 }
 
+// 10-dic-2026: devuelve la base que aprueba las horas de este colaborador ("BASE 3") o null.
+// Si la base de datos todavia no tiene la funcion, todo sigue como antes (directo a Buk).
+// Si falla por otra cosa NO se marca: mandar a Buk una marca de la Base 3 se saltaria su aprobacion.
+async function baseQueApruebaHoras(colaboradorId, sentido) {
+  if (!colaboradorId) return null;
+  let ultimo = null;
+  for (let intento = 1; intento <= 2; intento += 1) {
+    const { data, error } = await supabaseClient.rpc("base_que_aprueba_horas", {
+      p_colaborador_id: colaboradorId,
+      p_sentido: sentido
+    });
+    if (!error) return data || null;
+    if (error.code === "PGRST202" || /could not find the function/i.test(error.message || "")) return null;
+    ultimo = error;
+    if (intento < 2) await new Promise((resolve) => setTimeout(resolve, 900));
+  }
+  console.warn("[APROBACION] no se pudo preguntar la base que aprueba", ultimo);
+  throw new Error("No se pudo revisar quién aprueba esta marca (¿conexión?). No se guardó: toque Registrar asistencia otra vez.");
+}
+
 async function lookupObraIdDeColaborador(dni) {
   try {
     const { data, error } = await supabaseClient.functions.invoke("consultar-colaborador-buk", {
@@ -9425,12 +9598,17 @@ async function loadRechazoMarks() {
   const TOPE = 20000;
   let acumulado = [];
   let offset = 0;
+  // 10-dic-2026: las marcas que esperan la aprobacion de la Base 3 no son rechazos y no se
+  // reenvian desde aqui (se saltarian su aprobacion). Si la base de datos todavia no tiene la
+  // columna, se pide como antes.
+  const COLS_RECHAZO = "id,fecha,hora,jornada,sentido,origen,observacion,enviado_buk,buk_status,buk_error,colaboradores(dni,nombre)";
+  let columnasRechazo = `${COLS_RECHAZO},aprobacion_base`;
 
   try {
     while (offset < TOPE) {
       let query = supabaseClient
         .from("asistencias")
-        .select("id,fecha,hora,jornada,sentido,origen,observacion,enviado_buk,buk_status,buk_error,colaboradores(dni,nombre)")
+        .select(columnasRechazo)
         .not("enviado_buk", "is", true)
         .order("fecha", { ascending: false })
         .order("hora", { ascending: false });
@@ -9441,12 +9619,16 @@ async function loadRechazoMarks() {
 
       elements.rechazoStatus.textContent = `Cargando marcas rechazadas por Buk... (${acumulado.length})`;
       const { data, error } = await query;
+      if (error && columnasRechazo !== COLS_RECHAZO && (error.code === "42703" || /aprobacion_base/.test(error.message || ""))) {
+        columnasRechazo = COLS_RECHAZO;
+        continue;
+      }
       if (error) {
         elements.rechazoStatus.textContent = "No se pudieron cargar las marcas rechazadas.";
         return;
       }
       const batch = data || [];
-      acumulado = acumulado.concat(batch);
+      acumulado = acumulado.concat(batch.filter((m) => m.aprobacion_base !== "pendiente"));
       if (batch.length < PAGE) break;
       offset += PAGE;
     }
@@ -10600,7 +10782,8 @@ async function manualCaptureLocation() {
     state.manualLocation = location;
     elements.manualLocationButton?.classList.add("hidden");
     elements.manualLocationStatus.textContent =
-      `Ubicación lista: Lat ${Number(location.latitud).toFixed(6)}, Lon ${Number(location.longitud).toFixed(6)} (±${Math.round(location.precision || 0)} m).`;
+      (location.simulada ? `${UBICACION_SIMULADA_TEXTO}. ` : "")
+      + `Ubicación lista: Lat ${Number(location.latitud).toFixed(6)}, Lon ${Number(location.longitud).toFixed(6)} (±${Math.round(location.precision || 0)} m).`;
     elements.manualLocationStatus.classList.add("ok");
     maybeAutoOpenManualCamera();
   } finally {
@@ -10778,8 +10961,12 @@ async function registerManualExit(event) {
     }
 
     const ubic = state.manualLocation;
-    const observacion = `Salida manual. Motivo: ${motivo} | Autorizada por ${state.user.email || state.user.id} con código`;
-    const { data: insertedAttendance, error: insertError } = await supabaseClient
+    const observacion = `Salida manual. Motivo: ${motivo} | Autorizada por ${state.user.email || state.user.id} con código`
+      + (ubic?.simulada ? ` | ${UBICACION_SIMULADA_TEXTO}` : "");
+    // 11-dic-2026: se lee si la base de datos la dejo "por aprobar" (conductor de una base que
+    // aprueba las horas, como la Base 3). Si la base de datos todavia no tiene esas columnas, se
+    // guarda como antes.
+    const insertarSalidaManual = (columnas) => supabaseClient
       .from("asistencias")
       .insert({
         colaborador_id: colaborador.id,
@@ -10797,27 +10984,44 @@ async function registerManualExit(event) {
         ubicacion_precision_m: ubic?.precision ?? null,
         observacion
       })
-      .select("id")
+      .select(columnas)
       .single();
+    let { data: insertedAttendance, error: insertError } = await insertarSalidaManual("id,aprobacion_base,base_aprueba");
+    if (insertError && (insertError.code === "42703" || /aprobacion_base|base_aprueba/.test(insertError.message || ""))) {
+      ({ data: insertedAttendance, error: insertError } = await insertarSalidaManual("id"));
+    }
 
     if (insertError) throw insertError;
 
-    const { obraId: obraIdReal } = await lookupObraIdDeColaborador(colaborador.dni);
-    const obraIdAUsar = obraIdReal || BUK_OBRA_ID;
+    // Si la aprueba una base (el trigger trg_02_retener_para_base la dejo "pendiente"), NO se
+    // manda a Buk desde aqui: la base la revisa en CombuAsigna > Mi base > Aprobar horas y de
+    // alla sale a Buk. Mandarla aqui se saltaria la aprobacion (y Buk la recibiria dos veces).
+    const retenidaBase = insertedAttendance.aprobacion_base === "pendiente"
+      ? (insertedAttendance.base_aprueba || "base")
+      : null;
 
-    const { data: bukData, error: bukError } = await invocarBukConReintento({
-      asistencia_id: insertedAttendance.id,
-      obra_id: obraIdAUsar,
-      dni_colaborador: colaborador.dni,
-      jornada: jornadaBuk,
-      fecha,
-      hora,
-      sentido: "salida"
-    });
+    let bukData = null;
+    let bukError = null;
+    if (!retenidaBase) {
+      const { obraId: obraIdReal } = await lookupObraIdDeColaborador(colaborador.dni);
+      const obraIdAUsar = obraIdReal || BUK_OBRA_ID;
 
-    const bukOk = !bukError && !!bukData?.ok;
+      ({ data: bukData, error: bukError } = await invocarBukConReintento({
+        asistencia_id: insertedAttendance.id,
+        obra_id: obraIdAUsar,
+        dni_colaborador: colaborador.dni,
+        jornada: jornadaBuk,
+        fecha,
+        hora,
+        sentido: "salida"
+      }));
+    }
 
-    await marcarEstadoBukEnAsistencia(insertedAttendance.id, bukOk, bukData, bukError);
+    const bukOk = !retenidaBase && !bukError && !!bukData?.ok;
+
+    if (!retenidaBase) {
+      await marcarEstadoBukEnAsistencia(insertedAttendance.id, bukOk, bukData, bukError);
+    }
 
     // 3) Consumir el codigo (un solo uso) y dejar la auditoria completa:
     //    quien, ubicacion, foto y referencia a la marca creada.
@@ -10842,11 +11046,17 @@ async function registerManualExit(event) {
       salida: { fecha, hora, jornada: jornadaBuk },
       motivo,
       bukOk,
-      bukResultado: bukData ?? { error: bukError?.message || "sin respuesta" },
+      bukResultado: retenidaBase
+        ? { retenida_para: retenidaBase }
+        : (bukData ?? { error: bukError?.message || "sin respuesta" }),
       asistenciaId: insertedAttendance.id
     });
 
-    if (!bukOk) {
+    if (retenidaBase) {
+      setMessage(elements.manualMessage,
+        `Salida manual registrada. La ${retenidaBase} la revisa en CombuAsigna y desde allá se envía a Buk. Administracion fue notificada.`,
+        "success");
+    } else if (!bukOk) {
       setMessage(elements.manualMessage, "Salida guardada, pero no se pudo enviar a Buk/Ctrlit. Administracion fue notificada.", "error");
     } else {
       setMessage(elements.manualMessage, "Salida manual registrada y enviada a Buk/Ctrlit. Administracion fue notificada.", "success");

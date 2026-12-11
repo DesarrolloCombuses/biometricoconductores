@@ -1,4 +1,4 @@
-const APP_VERSION = "20261210a-incapacidad-codigo";
+const APP_VERSION = "20261211a-aprobacion-base3";
 const CACHE_NAME = `combuses-asistencia-${APP_VERSION}`;
 const APP_SHELL = [
   "./asistencia-web.html",
