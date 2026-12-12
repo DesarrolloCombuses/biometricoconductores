@@ -7151,11 +7151,8 @@ async function submitAttendance(event) {
       const bukParte = (bukOk || retenidaBase) ? "" : ` Ademas, Buk rechazo la marca (queda pendiente): ${bukErrorText}.`;
       setMessage(elements.formMessage, `Asistencia guardada, pero Sonar no asigno el conductor: ${sonarDebug}.${bukParte}`, "error");
     } else if (retenidaBase) {
-      setMessage(
-        elements.formMessage,
-        `Asistencia registrada. La ${baseAprueba} revisa la hora en CombuAsigna y desde allá se envía a Buk.`,
-        "success"
-      );
+      // 12-dic-2026: el conductor no ve que la marca espera la aprobacion de la base (la base la revisa en CombuAsigna).
+      setMessage(elements.formMessage, "Asistencia registrada.", "success");
     } else if (!bukOk) {
       setMessage(
         elements.formMessage,
@@ -7189,14 +7186,14 @@ async function submitAttendance(event) {
         ? `${Number(location.latitud).toFixed(5)}, ${Number(location.longitud).toFixed(5)}`
         : "SIN UBICACION", !(location.latitud && location.longitud)],
       retenidaBase
-        ? ["Estado Buk", `Por aprobar: la ${baseAprueba} la revisa en CombuAsigna y la envía a Buk`]
+        ? null   // 12-dic-2026: sin "Estado Buk" cuando la aprueba la base: el conductor no ve la aprobacion
         : ["Estado Buk", bukOk ? "Aceptada por Buk/Ctrlit" : `Rechazada (pendiente): ${bukErrorText}`, !bukOk]
     ].filter(Boolean);
 
     showRegistroModal({
       titulo: (bukOk || retenidaBase) ? "Asistencia registrada" : "Marca guardada (pendiente de Buk)",
       subtitulo: retenidaBase
-        ? `La marca se guardó. La ${baseAprueba} la aprueba en CombuAsigna y desde allá se envía a Buk.`
+        ? "La marca se guardó."
         : bukOk
           ? "La marca se guardo y se envio a Buk/Ctrlit."
           : "La marca quedo guardada. Buk/Ctrlit la rechazo y quedo pendiente de reenvio.",
@@ -11053,9 +11050,7 @@ async function registerManualExit(event) {
     });
 
     if (retenidaBase) {
-      setMessage(elements.manualMessage,
-        `Salida manual registrada. La ${retenidaBase} la revisa en CombuAsigna y desde allá se envía a Buk. Administracion fue notificada.`,
-        "success");
+      setMessage(elements.manualMessage, "Salida manual registrada. Administracion fue notificada.", "success");
     } else if (!bukOk) {
       setMessage(elements.manualMessage, "Salida guardada, pero no se pudo enviar a Buk/Ctrlit. Administracion fue notificada.", "error");
     } else {
